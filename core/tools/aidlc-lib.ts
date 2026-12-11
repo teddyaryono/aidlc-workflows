@@ -27434,16 +27434,72 @@ function withRepoBaselineAdditions(
       : null;
     return cloned === null ? [] : [new Map([...cloned].map(([key, entry]) => [`${repo}${key}`, entry]))];
   });
-  if (additions.length === 0 && arrived.length === 0) {
+  // A repo linked after the baseline that no add, clone or commit holds (the
+  // work's repos found later, as reclassify records them) joins as the first
+  // later listing that has it: a stage's next start, or the
+  // files a Unit's build found, taken once it was there.
+  const arrivedRepos = new Set(arrived.flatMap((entries) => [...entries.keys()].map((key) => splitSourcePathKey(key)?.repo ?? "")));
+  const later = laterListingsHolding(
+    projectDir, stageSlug, unlisted.filter((repo) => !named.has(repo) && !arrivedRepos.has(repo)), rows, from, intent, space,
+  );
+  if (additions.length === 0 && arrived.length === 0 && later.size === 0) {
     return kept.size === baseline.listing.size ? baseline : { state: "ready", listing: kept };
   }
   const listing: WorkspaceSourceListing = new Map(kept);
+  for (const entries of later.values()) for (const [key, entry] of entries) listing.set(key, entry);
   for (const entries of joined.values()) for (const [key, entry] of entries) listing.set(key, entry);
   for (const entries of arrived) for (const [key, entry] of entries) listing.set(key, entry);
   for (const [key, entry] of written) listing.set(key, entry);
   return { state: "ready", listing };
 }
 export { withRepoBaselineAdditions };
+
+// Of `repos`, each one's files as the first listing after `from` that holds
+// any of them: the Source Baseline a later row of this stage's record kept, in
+// the order of the record, then the listings a Unit's build took (brought-files
+// in the engine folder), oldest first. A repo no later listing holds is not in
+// the map, and reads as new as it did before.
+function laterListingsHolding(
+  projectDir: string,
+  stageSlug: string,
+  repos: readonly string[],
+  rows: readonly AuditShardEvent[],
+  from: AuditShardEvent,
+  intent?: string,
+  space?: string,
+): Map<string, WorkspaceSourceListing> {
+  const found = new Map<string, WorkspaceSourceListing>();
+  if (repos.length === 0) return found;
+  const take = (listing: WorkspaceSourceListing | null): void => {
+    if (listing === null) return;
+    for (const repo of repos) {
+      if (found.has(repo)) continue;
+      const entries = new Map([...listing].filter(([key]) => splitSourcePathKey(key)?.repo === repo));
+      if (entries.size > 0) found.set(repo, entries);
+    }
+  };
+  for (const row of sortAttemptEvents(rows.filter((one) =>
+    !(one.shard === from.shard && one.pos === from.pos) && !attemptEventDefinitelyBefore(one, from)))) {
+    const field = auditBlockField(row.block, "Source Baseline");
+    if (field === null || field === UNBINDABLE_FINGERPRINT) continue;
+    take(readBaselineSourceSnapshot(projectDir, stageSlug, field, intent, space));
+    if (found.size === repos.length) return found;
+  }
+  try {
+    const dir = join(engineDir(projectDir, intent, space), "brought-files");
+    const taken = readdirSync(dir)
+      .filter((name) => /^unit-[0-9a-f]{12}\.tsv$/.test(name))
+      .map((name) => ({ path: join(dir, name), at: lstatSync(join(dir, name)).mtimeMs }))
+      .sort((a, b) => a.at - b.at);
+    for (const { path } of taken) {
+      take(parseSourceListing(readFileSync(path, "utf-8")));
+      if (found.size === repos.length) break;
+    }
+  } catch {
+    // No Unit's listing here.
+  }
+  return found;
+}
 
 // What a clone's install writes at the workspace root: repos.json and
 // workspace-sync's two generated files.
