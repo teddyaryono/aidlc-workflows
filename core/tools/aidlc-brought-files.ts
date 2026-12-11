@@ -168,7 +168,8 @@ export interface RemoteBranchCopy {
  * Of `keys` (source paths changed from `start` to `now`), the files the remote
  * branch of their own repository moved on since this work found them: after a
  * `git pull`, a teammate's. That branch is the one the folder's checked-out
- * branch tracks, a remote's branch as this clone last fetched it, as far as
+ * branch tracks, or the one its remote names as default (a merge of that into
+ * a feature branch), a remote's branch as this clone last fetched it, as far as
  * this checkout has merged it (their merge base), so nothing fetched and not
  * merged counts. Moved on: the branch holds the path otherwise than `start`
  * does, or not at all, and a commit on its history held it as `start` does (it
@@ -204,12 +205,14 @@ export function remoteBranchCopies(
       const dir = checkout?.checkout.real ?? (parsed.repo === "" ? projectDir : repoDir(projectDir, parsed.repo));
       folders.set(dir, (folders.get(dir) ?? new Map<string, string>()).set(path, key));
     }
+    // Each folder is read against its upstream branch, then against its remote's default branch: a merge of the
+    // default branch into a feature branch brings files the feature branch's own upstream has never held.
     // A submodule's folder is read after the folder above it, with `at`, the commit its entry on that branch records,
     // and `gone`, its paths a commit on the branch above held as the work found them.
-    const reads: Array<{ dir: string; paths: Map<string, string>; at?: string; gone?: Set<string> }> =
-      [...folders].map(([dir, paths]) => ({ dir, paths }));
-    for (const { dir, paths, at, gone } of reads) {
-      const branch = at === undefined ? git(dir, ["rev-parse", "--symbolic-full-name", "@{upstream}"])?.toString("utf-8").trim() : undefined;
+    const reads: Array<{ dir: string; paths: Map<string, string>; at?: string; gone?: Set<string>; defaultBranch?: boolean }> =
+      [...folders].flatMap(([dir, paths]) => [{ dir, paths }, { dir, paths: new Map(paths), defaultBranch: true }]);
+    for (const { dir, paths, at, gone, defaultBranch } of reads) {
+      const branch = at !== undefined ? undefined : defaultBranch === true ? defaultRemoteBranch(dir) : git(dir, ["rev-parse", "--symbolic-full-name", "@{upstream}"])?.toString("utf-8").trim();
       const base = at ?? (branch?.startsWith("refs/remotes/") ? git(dir, ["merge-base", "HEAD", branch])?.toString("utf-8").trim() : undefined);
       if (!base) continue;
       // The branch's entries in this folder, by path: mode and object. A read that fails leaves the folder out.
@@ -274,16 +277,25 @@ export function remoteBranchCopies(
       for (const path of [...added, ...[...others.keys()].filter((one) => earlier.has(one))]) {
         const key = paths.get(path) ?? "";
         const blob = theirs.get(path);
-        copies.set(key, {
-          sha: blob == null ? "" : committedTextSha256(blob),
-          held: tree.has(path) ? asTheBranch(path, now.get(key), anyFileMode) : !now.has(key),
-        });
+        const held = tree.has(path) ? asTheBranch(path, now.get(key), anyFileMode) : !now.has(key);
+        // A branch that already holds the file as it is now is the answer; another branch never takes it back.
+        if (copies.get(key)?.held === true) continue;
+        copies.set(key, { sha: blob == null ? "" : committedTextSha256(blob), held });
       }
     }
   } catch {
     // Nothing read: every file is named like any other changed file.
   }
   return copies;
+}
+
+// The branch the folder's remote names as its default (`refs/remotes/<remote>/HEAD`), as this clone last fetched
+// it; the upstream's remote when the checked-out branch tracks one, else origin. Undefined when there is none.
+function defaultRemoteBranch(dir: string): string | undefined {
+  const upstream = git(dir, ["rev-parse", "--symbolic-full-name", "@{upstream}"])?.toString("utf-8").trim();
+  const remote = upstream?.startsWith("refs/remotes/") ? upstream.split("/")[2] : "origin";
+  const head = git(dir, ["symbolic-ref", "-q", `refs/remotes/${remote}/HEAD`])?.toString("utf-8").trim();
+  return head?.startsWith("refs/remotes/") ? head : undefined;
 }
 
 // Of `found` (each path with its listing entry as the work found it), the ones
